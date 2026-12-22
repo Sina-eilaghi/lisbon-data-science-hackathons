@@ -137,17 +137,43 @@ def plot_target_rate_and_counts(df, column, target="label", figsize=(10, 7), sor
     plt.show()
 
 
-def plot_lower_triangle_corr(df, figsize=(12, 8)):
-    """Show the lower triangle of the correlation matrix of `df` as a table and a heatmap."""
-    cor_mat = df.corr()
+def plot_lower_triangle_corr(df, figsize=(12, 8), method="pearson", title=None):
+    """Heatmap of the lower triangle of the correlation matrix of `df` (method: pearson, spearman or kendall).
+    Returns the lower-triangle matrix."""
+    cor_mat = df.corr(method=method)
     upper_triangle_mask = np.triu(np.ones(cor_mat.shape)).astype(bool)
     cor_mat_lower = cor_mat.mask(upper_triangle_mask)
 
     plt.figure(figsize=figsize)
-    sns.heatmap(cor_mat_lower, annot=True, cmap="RdBu_r")
+    sns.heatmap(cor_mat_lower, annot=True, fmt=".2f", cmap="RdBu_r", vmin=-1, vmax=1, linewidths=0.5,
+                annot_kws={"size": 11}, cbar_kws={"label": f"{method} correlation"})
+    plt.title(title or f"{method.capitalize()} correlation", fontsize=15)
+    plt.xticks(rotation=45, ha="right")
+    plt.tight_layout()
     plt.show()
     return cor_mat_lower
 
+
+def high_corr_pairs(corr, threshold=0.5):
+    """Pairs of variables with |correlation| >= `threshold`, from a correlation matrix, strongest first."""
+    lower = corr.where(np.tril(np.ones(corr.shape), k=-1).astype(bool))
+    pairs = lower.stack().rename("corr").reset_index()
+    pairs.columns = ["variable_1", "variable_2", "corr"]
+    pairs = pairs[pairs["corr"].abs() >= threshold]
+    return pairs.reindex(pairs["corr"].abs().sort_values(ascending=False).index).reset_index(drop=True)
+
+
+def woe_transform(df, columns, target="label"):
+    """Replace each variable in `columns` by the WOE (weight of evidence) of its bin, with scorecardpy.
+
+    Numeric and categorical variables both become numbers on the same scale (missing values get their own bin),
+    so they can be compared with each other, for example in a correlation matrix. `df[target]` must be 0/1.
+    Returns a DataFrame with the same column names as `columns`.
+    """
+    bins = sc.woebin(df[list(columns) + [target]], y=target, no_cores=1, print_info=False)
+    woe = sc.woebin_ply(df[list(columns)], bins, print_info=False)
+    woe = woe.rename(columns=lambda c: c.removesuffix("_woe"))
+    return woe[list(columns)]   # same order as `columns`
 
 
 def get_unique_values(s):
