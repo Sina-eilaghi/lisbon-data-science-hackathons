@@ -171,7 +171,7 @@ def woe_transform(df, columns, target="label"):
     Returns a DataFrame with the same column names as `columns`.
     """
     bins = sc.woebin(df[list(columns) + [target]], y=target, no_cores=1, print_info=False)
-    woe = sc.woebin_ply(df[list(columns)], bins, print_info=False)
+    woe = sc.woebin_ply(df[list(columns)], bins, no_cores=1, print_info=False)
     woe = woe.rename(columns=lambda c: c.removesuffix("_woe"))
     return woe[list(columns)]   # same order as `columns`
 
@@ -329,3 +329,143 @@ def woe_bins_and_iv(df, column, target="label", plot=True):
         columns = ["bin_name"] + columns
     return table[columns].reset_index(drop=True)
 
+
+def evaluate_ranking(y_true, proba, top_shares=(0.05, 0.10, 0.20)):
+    """Threshold-free quality of a model's fraud probabilities, for any binary target.
+
+    - AUC: chance that a random fraud order gets a higher probability than a random good one.
+    - KS: largest gap between the share of fraud and the share of good orders caught, sorted by probability.
+    - PR-AUC (average precision): like AUC but focused on the rare class, so it is harsher on imbalanced data.
+    - recall@top x%: share of ALL fraud found when we flag only the x% orders with the highest probability.
+    """
+    from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
+
+    y_true = np.asarray(y_true)
+    proba = np.asarray(proba)
+    fpr_, tpr_, _ = roc_curve(y_true, proba)
+    result = {
+        "AUC": roc_auc_score(y_true, proba),
+        "KS": (tpr_ - fpr_).max(),
+        "PR-AUC": average_precision_score(y_true, proba),
+    }
+    order = np.argsort(-proba)
+    for share in top_shares:
+        n_top = int(round(share * len(y_true)))
+        result[f"recall@top {share:.0%}"] = y_true[order[:n_top]].sum() / y_true.sum()
+    return result
+
+
+def aggregate_importance(feature_names, values, variables):
+    """Sum the importance of the one-hot columns of each original variable (e.g. payment_method_grouped_Others
+    + payment_method_grouped_Unknown + ... -> payment_method_grouped). Returns a Series, sorted, summing to 1."""
+    importance = pd.Series(np.abs(np.asarray(values, dtype=float)), index=feature_names)
+    totals = {}
+    for name, value in importance.items():
+        clean = name.split("__", 1)[-1].replace("missingindicator_", "", 1)
+        # the longest variable name that the column starts with (so that "bin_type" is not mixed with "bin_type_grouped")
+        owner = max((v for v in variables if clean.startswith(v)), key=len, default=clean)
+        totals[owner] = totals.get(owner, 0.0) + value
+    return (pd.Series(totals) / sum(totals.values())).sort_values(ascending=False)
+
+
+class FrequencyEncoder:
+    """Custom scikit-learn transformer (frequency encoding) for ONE column.
+
+    fit: remembers how many times each value appears in the training data.
+    transform: replaces each value by that count (0 for a value never seen in training).
+    fit_transform (used on the training data): the order itself is not counted, so the training rows see the same kind of
+    number as new rows (how many OTHER training orders have this value). Works inside a Pipeline / ColumnTransformer and in
+    cross-validation, where it is learned again on each training fold (no leakage).
+    """
+
+    def __init__(self, name="value_seen_before"):
+        self.name = name
+
+    def get_params(self, deep=True):
+        return {"name": self.name}
+
+    def set_params(self, **params):
+        for key, value in params.items():
+            setattr(self, key, value)
+        return self
+
+    def fit(self, X, y=None):
+        values = pd.Series(np.asarray(X).ravel())
+        self.counts_ = values.value_counts()
+        return self
+
+    def transform(self, X):
+        values = pd.Series(np.asarray(X).ravel())
+        return values.map(self.counts_).fillna(0).to_numpy(dtype=float).reshape(-1, 1)
+
+    def fit_transform(self, X, y=None):
+        return self.fit(X).transform(X) - 1
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array([self.name])
+
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Features from the order date and from the history of the orders (section 11 of the notebook)
+# ---------------------------------------------------------------------------------------------------------------
+def cyclical_time_features(order_date):
+    """Hour of the day and day of the week as sin/cos pairs, so that 23:00 is close to 00:00 and Sunday is close to Monday."""
+    order_date = pd.to_datetime(order_date)
+    out = pd.DataFrame(index=order_date.index)
+    out["hour_sin"] = np.sin(2 * np.pi * order_date.dt.hour / 24)
+    out["hour_cos"] = np.cos(2 * np.pi * order_date.dt.hour / 24)
+    out["weekday_sin"] = np.sin(2 * np.pi * order_date.dt.weekday / 7)
+    out["weekday_cos"] = np.cos(2 * np.pi * order_date.dt.weekday / 7)
+    out["is_weekend"] = (order_date.dt.weekday >= 5).astype(int)
+    return out
+
+
+def _past_counts(order_date, key, windows):
+    """For each row: number of EARLIER rows with the same key in the last `windows`, and hours since the previous row with the same key."""
+    frame = pd.DataFrame({"order_date": order_date.to_numpy(), "key": key.to_numpy(), "one": 1.0, "row": np.arange(len(order_date))})
+    frame = frame.sort_values(["key", "order_date"], kind="stable")
+    out = pd.DataFrame(index=np.arange(len(order_date)))
+    for window in windows:
+        counts = frame.set_index("order_date").groupby("key")["one"].rolling(window, closed="left").count()   # closed='left': the order itself is not counted
+        out[f"same_{window.lower()}"] = pd.Series(counts.to_numpy(), index=frame["row"].to_numpy()).fillna(0)   # no earlier order = 0
+    previous = frame.groupby("key")["order_date"].shift(1)
+    out["hours_since_previous"] = pd.Series(((frame["order_date"] - previous).dt.total_seconds() / 3600).to_numpy(), index=frame["row"].to_numpy())
+    return out
+
+
+def order_history_features(df, windows=("1D", "7D", "30D")):
+    """Rolling features that only look at EARLIER orders (never at the label, never at the future).
+
+    - amount_*: how many earlier orders had the same exact amount in the last 1/7/30 days, and the hours since the last one.
+    - card_*: the same for orders with the same card details (brand, type, expiry, billing country, AVS code). The data has no
+      customer id, so the card details are the closest thing to "the same customer". Orders without card details get NaN.
+    - amount_vs_email_avg: the amount divided by the average amount that this email spent in the last 180 days.
+    Works on any mix of orders (train + test together), the rows can be in any order. Returns a DataFrame with the same index.
+    """
+    df = df.reset_index(drop=False) if df.index.has_duplicates else df.copy()
+    out = pd.DataFrame(index=df.index)
+    amount = _past_counts(df["order_date"], df["amount_usd"].astype(str), windows)
+    card_cols = ["bin_brand", "bin_type", "card_expiration_date", "billing_address_country_code", "avs_code"]
+    card_key = df[card_cols].astype(str).agg("|".join, axis=1)
+    has_card = df["card_expiration_date"].notna().to_numpy()
+    card = _past_counts(df["order_date"], card_key, windows)
+    for name, table, valid in [("amount", amount, np.ones(len(df), dtype=bool)), ("card", card, has_card)]:
+        for column in table.columns:
+            out[f"{name}_{column}"] = table[column].where(valid).to_numpy()
+    out["amount_vs_email_avg"] = (df["amount_usd"] / df["email_amount_spent_avg_180d"]).to_numpy()
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Risk deciles and calibration (section 12 of the notebook)
+# ---------------------------------------------------------------------------------------------------------------
+def decile_table(y_true, proba, n_groups=10):
+    """Sort the orders from the highest to the lowest probability, cut them in `n_groups` equal groups and describe each group."""
+    frame = pd.DataFrame({"y": np.asarray(y_true), "p": np.asarray(proba)}).sort_values("p", ascending=False).reset_index(drop=True)
+    frame["group"] = np.minimum(frame.index * n_groups // len(frame), n_groups - 1) + 1       # 1 = riskiest group
+    table = frame.groupby("group").agg(orders=("y", "size"), frauds=("y", "sum"), fraud_rate=("y", "mean"), mean_predicted=("p", "mean"))
+    table["lift"] = table["fraud_rate"] / frame["y"].mean()
+    table["share_of_all_frauds"] = table["frauds"] / frame["y"].sum()
+    table["cumulative_share_of_frauds"] = table["share_of_all_frauds"].cumsum()
+    return table
